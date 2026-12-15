@@ -8,8 +8,9 @@
  * real API.
  */
 
+import * as fs from 'fs';
 import * as path from 'path';
-import { runTests } from '@vscode/test-electron';
+import { downloadAndUnzipVSCode, runTests } from '@vscode/test-electron';
 
 async function main(): Promise<void> {
     try {
@@ -17,7 +18,13 @@ async function main(): Promise<void> {
         const extensionDevelopmentPath = path.resolve(__dirname, '..');
         const extensionTestsPath = path.resolve(__dirname, 'suite', 'index.js');
 
+        // macOS 新版宿主入口名为 Code，旧测试工具仍返回 Electron。
+        const downloaded = await downloadAndUnzipVSCode(); // 测试工具解析的宿主入口
+        const macCode = path.join(path.dirname(downloaded), 'Code'); // 同一应用内的新版入口
+        const vscodeExecutablePath = process.platform === 'darwin' && !fs.existsSync(downloaded) && fs.existsSync(macCode)
+            ? macCode : downloaded; // 实际测试宿主路径
         await runTests({
+            vscodeExecutablePath,
             extensionDevelopmentPath,
             extensionTestsPath,
             // Open an empty workspace so activation is command-triggered, not
