@@ -249,8 +249,29 @@ export class WorkspaceState {
 
             fs.mkdirSync(path.dirname(localPath), { recursive: true });
             const content = await restClient.downloadItemBuffer(item.path);
-            fs.writeFileSync(localPath, content);
-            fs.chmodSync(localPath, 0o444);
+            if (existing && fs.existsSync(localPath)) {
+                // Stage beside the target: a failed write or rename must leave the
+                // original read-only file intact, including its permissions.
+                const staging = fs.mkdtempSync(path.join(path.dirname(localPath), '.tfvc-')); // 同卷替换暂存目录
+                const replacement = path.join(staging, 'content'); // 已下载的只读新版本
+                try {
+                    fs.writeFileSync(replacement, content, { flag: 'wx' });
+                    fs.chmodSync(replacement, 0o444);
+                    if (!fs.lstatSync(localPath).isFile() || await computeFileHash(localPath) !== existing.hash ||
+                        this.pending.checkouts.some(c => samePath(c, localPath)) ||
+                        this.pending.adds.some(a => samePath(a, localPath)) ||
+                        this.pending.deletes.some(d => samePath(d, item.path))) {
+                        results.push({ path: localPath, action: 'conflict' });
+                        continue;
+                    }
+                    fs.renameSync(replacement, localPath);
+                } finally {
+                    fs.rmSync(staging, { recursive: true, force: true });
+                }
+            } else {
+                fs.writeFileSync(localPath, content, { flag: 'wx' });
+                fs.chmodSync(localPath, 0o444);
+            }
 
             const hash = await computeFileHash(localPath);
             const stat = fs.statSync(localPath);
