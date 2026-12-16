@@ -241,6 +241,56 @@ describe('WorkspaceState', () => {
         assert.strictEqual(persistedBaseline.items.length, 1);
     });
 
+    // 只读基线样本：首版文件由真实的工作区初始化流程生成。
+    async function readOnlyFixture() {
+        const state = new WorkspaceState(tmpDir, scope); // 测试工作区
+        const localPath = path.join(tmpDir, 'tracked.txt'); // 已跟踪的只读文件
+        const item = { path: `${scope}/tracked.txt`, version: 1, isFolder: false, url: '' }; // 服务器文件版本
+        const client = { // 模拟下载服务
+            listItems: async () => [item],
+            downloadItemBuffer: async () => Buffer.from(`version ${item.version}`),
+        };
+        await state.initialize(client as any);
+        item.version = 2;
+        return { state, localPath, client };
+    }
+
+    it('replaces a read-only Get Latest target and keeps the new version read-only', async () => {
+        const { state, localPath, client } = await readOnlyFixture(); // 工作区、只读目标和下载服务
+        assert.strictEqual(fs.statSync(localPath).mode & 0o200, 0);
+        assert.deepStrictEqual(await state.syncBaseline(client as any), [{ path: localPath, action: 'replacing' }]);
+        assert.strictEqual(fs.readFileSync(localPath, 'utf8'), 'version 2');
+        assert.strictEqual(fs.statSync(localPath).mode & 0o200, 0);
+        assert.strictEqual(new WorkspaceState(tmpDir, scope).getBaselineItem(localPath)?.version, 2);
+    });
+
+    it('preserves bytes, permissions and baseline if Get Latest cannot install the replacement', async t => {
+        const { state, localPath, client } = await readOnlyFixture(); // 工作区、只读目标和下载服务
+        const before = fs.readdirSync(tmpDir); // 替换前的目录清单
+        t.mock.method(require('node:fs'), 'renameSync', () => { throw new Error('replacement failed'); });
+        await assert.rejects(state.syncBaseline(client as any), /replacement failed/);
+        assert.strictEqual(fs.readFileSync(localPath, 'utf8'), 'version 1');
+        assert.strictEqual(fs.statSync(localPath).mode & 0o200, 0);
+        assert.strictEqual(state.getBaselineItem(localPath)?.version, 1);
+        assert.strictEqual(new WorkspaceState(tmpDir, scope).getBaselineItem(localPath)?.version, 1);
+        assert.deepStrictEqual(fs.readdirSync(tmpDir), before);
+    });
+
+    it('keeps a successful replacement when staging cleanup fails', async t => {
+        const { state, localPath, client } = await readOnlyFixture(); // 工作区、只读目标和下载服务
+        const rmSync = fs.rmSync.bind(fs); // 原始清理函数
+        t.mock.method(require('node:fs'), 'rmSync', (target: fs.PathLike, options?: fs.RmDirOptions) => {
+            if (String(target).includes(`${path.sep}.tfvc-`)) { throw new Error('cleanup failed'); }
+            return rmSync(target, options);
+        });
+        assert.deepStrictEqual(await state.syncBaseline(client as any), [{ path: localPath, action: 'replacing' }]);
+        assert.strictEqual(fs.readFileSync(localPath, 'utf8'), 'version 2');
+        assert.strictEqual(fs.statSync(localPath).mode & 0o200, 0);
+        assert.strictEqual(state.getBaselineItem(localPath)?.version, 2);
+        assert.strictEqual(new WorkspaceState(tmpDir, scope).getBaselineItem(localPath)?.version, 2);
+        assert.ok(fs.readdirSync(tmpDir).some(name => name.startsWith('.tfvc-')));
+    });
+
     it('syncBaseline reports conflict when new server file collides with local file (C4)', async () => {
         // No baseline entry for this path; a local file already exists there.
         const stateDir = path.join(tmpDir, '.vscode-tfvc');
