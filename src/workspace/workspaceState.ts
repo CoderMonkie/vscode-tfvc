@@ -266,7 +266,11 @@ export class WorkspaceState {
                     }
                     fs.renameSync(replacement, localPath);
                 } finally {
-                    fs.rmSync(staging, { recursive: true, force: true });
+                    try {
+                        fs.rmSync(staging, { recursive: true, force: true });
+                    } catch (err) {
+                        try { this.log(`Could not clean up staging directory ${staging}: ${err}`); } catch { /* cleanup must not mask the sync result */ }
+                    }
                 }
             } else {
                 fs.writeFileSync(localPath, content, { flag: 'wx' });

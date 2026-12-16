@@ -276,6 +276,21 @@ describe('WorkspaceState', () => {
         assert.deepStrictEqual(fs.readdirSync(tmpDir), before);
     });
 
+    it('keeps a successful replacement when staging cleanup fails', async t => {
+        const { state, localPath, client } = await readOnlyFixture(); // 工作区、只读目标和下载服务
+        const rmSync = fs.rmSync.bind(fs); // 原始清理函数
+        t.mock.method(require('node:fs'), 'rmSync', (target: fs.PathLike, options?: fs.RmDirOptions) => {
+            if (String(target).includes(`${path.sep}.tfvc-`)) { throw new Error('cleanup failed'); }
+            return rmSync(target, options);
+        });
+        assert.deepStrictEqual(await state.syncBaseline(client as any), [{ path: localPath, action: 'replacing' }]);
+        assert.strictEqual(fs.readFileSync(localPath, 'utf8'), 'version 2');
+        assert.strictEqual(fs.statSync(localPath).mode & 0o200, 0);
+        assert.strictEqual(state.getBaselineItem(localPath)?.version, 2);
+        assert.strictEqual(new WorkspaceState(tmpDir, scope).getBaselineItem(localPath)?.version, 2);
+        assert.ok(fs.readdirSync(tmpDir).some(name => name.startsWith('.tfvc-')));
+    });
+
     it('syncBaseline reports conflict when new server file collides with local file (C4)', async () => {
         // No baseline entry for this path; a local file already exists there.
         const stateDir = path.join(tmpDir, '.vscode-tfvc');
