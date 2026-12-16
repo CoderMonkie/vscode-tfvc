@@ -616,4 +616,325 @@ describe('WorkspaceState', () => {
         assert.strictEqual(fs.readFileSync(filePath, 'utf8'), originalContent);
     });
 
+    // ── First sync over existing local files ──────────────────────────
+
+    /** Fake server with a mutable file list. `failOn` makes the download of one file fail. */
+    function fakeServer(files: Record<string, string>, failOn?: string) {
+        const calls = { listItems: 0 };
+        const client = {
+            listItems: async () => {
+                calls.listItems++;
+                return Object.keys(files).map(name => ({ path: `${scope}/${name}`, version: 1, isFolder: false, url: '' }));
+            },
+            downloadItemBuffer: async (serverPath: string) => {
+                const name = serverPath.slice(scope.length + 1);
+                if (name === failOn) { throw new Error('network down'); }
+                return Buffer.from(files[name]);
+            },
+        };
+        return { client: client as any, calls, files };
+    }
+
+    const isReadOnly = (p: string) => (fs.statSync(p).mode & 0o200) === 0;
+    const statePath = (name: string) => path.join(tmpDir, '.vscode-tfvc', name);
+
+    function writeLocal(name: string, content: string, readOnly: boolean): string {
+        const p = path.join(tmpDir, name);
+        fs.writeFileSync(p, content);
+        fs.chmodSync(p, readOnly ? 0o444 : 0o644);
+        return p;
+    }
+
+    it('first sync writes a missing file read-only and records it in the baseline', async () => {
+        const { client } = fakeServer({ 'a.txt': 'server a' });
+        const state = new WorkspaceState(tmpDir, scope);
+        const result = await state.initialize(client);
+        const p = path.join(tmpDir, 'a.txt');
+        assert.deepStrictEqual(result.keptLocalFiles, []);
+        assert.strictEqual(fs.readFileSync(p, 'utf8'), 'server a');
+        assert.ok(isReadOnly(p));
+        assert.strictEqual(state.getBaselineItem(p)?.hash, md5base64('server a'));
+        assert.deepStrictEqual(await state.getPendingChanges(), []);
+    });
+
+    for (const readOnly of [true, false]) {
+        it(`first sync keeps a ${readOnly ? 'read-only' : 'writable'} file with the same bytes, makes it read-only and tracks it normally`, async () => {
+            const p = writeLocal('a.txt', 'server a', readOnly);
+            const { client } = fakeServer({ 'a.txt': 'server a' });
+            const state = new WorkspaceState(tmpDir, scope);
+            const result = await state.initialize(client);
+            assert.deepStrictEqual(result.keptLocalFiles, []);
+            assert.strictEqual(fs.readFileSync(p, 'utf8'), 'server a');
+            assert.ok(isReadOnly(p));
+            assert.strictEqual(state.getBaselineItem(p)?.mtime, fs.statSync(p).mtimeMs);
+            assert.deepStrictEqual(await state.getPendingChanges(), []);
+        });
+    }
+
+    it('first sync replaces a different read-only file with the server version', async () => {
+        const p = writeLocal('a.txt', 'left by an earlier tool', true);
+        const { client } = fakeServer({ 'a.txt': 'server a' });
+        const state = new WorkspaceState(tmpDir, scope);
+        const result = await state.initialize(client);
+        assert.deepStrictEqual(result.keptLocalFiles, []);
+        assert.strictEqual(fs.readFileSync(p, 'utf8'), 'server a');
+        assert.ok(isReadOnly(p));
+        assert.deepStrictEqual(await state.getPendingChanges(), []);
+        assert.ok(!fs.readdirSync(tmpDir).some(n => n.startsWith('.tfvc-')), 'no staging directory left');
+    });
+
+    it('first sync keeps a different writable file and reports it as a pending edit', async () => {
+        const p = writeLocal('a.txt', 'my local work', false);
+        writeLocal('b.txt', 'server b', true);
+        const { client } = fakeServer({ 'a.txt': 'server a', 'b.txt': 'server b' });
+        const state = new WorkspaceState(tmpDir, scope);
+        const result = await state.initialize(client);
+
+        assert.deepStrictEqual(result.keptLocalFiles, [p]);
+        assert.strictEqual(fs.readFileSync(p, 'utf8'), 'my local work');
+        assert.ok(!isReadOnly(p), 'a kept file stays writable');
+        assert.strictEqual(state.getBaselineItem(p)?.hash, md5base64('server a'), 'baseline holds the server hash');
+        const expected = [{ localPath: p, serverPath: `${scope}/a.txt`, changeType: 'edit' }];
+        assert.deepStrictEqual(await state.getPendingChanges(), expected);
+        // The mark survives a reload from baseline.json.
+        assert.deepStrictEqual(await new WorkspaceState(tmpDir, scope).getPendingChanges(), expected);
+    });
+
+    it('Get Latest reports a kept file as a conflict after the server changed it and keeps its bytes', async () => {
+        const p = writeLocal('a.txt', 'my local work', false);
+        const server = fakeServer({ 'a.txt': 'server a' });
+        const state = new WorkspaceState(tmpDir, scope);
+        await state.initialize(server.client);
+
+        const listItems = server.client.listItems;
+        server.client.listItems = async () => (await listItems()).map((i: any) => ({ ...i, version: 2 }));
+        server.files['a.txt'] = 'server a, newer';
+        assert.deepStrictEqual(await state.syncBaseline(server.client), [{ path: p, action: 'conflict' }]);
+        assert.strictEqual(fs.readFileSync(p, 'utf8'), 'my local work');
+        assert.strictEqual(state.getBaselineItem(p)?.version, 1);
+    });
+
+    it('undo of a kept file restores the server version', async () => {
+        const p = writeLocal('a.txt', 'my local work', false);
+        const { client } = fakeServer({ 'a.txt': 'server a' });
+        const state = new WorkspaceState(tmpDir, scope);
+        await state.initialize(client);
+        await state.undoChanges(client, [p]);
+        assert.strictEqual(fs.readFileSync(p, 'utf8'), 'server a');
+        assert.ok(isReadOnly(p));
+        assert.deepStrictEqual(await state.getPendingChanges(), []);
+    });
+
+    it('first sync fails loud when a directory sits where a file belongs and touches nothing', async () => {
+        const dir = path.join(tmpDir, 'a.txt');
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, 'inside.txt'), 'keep me');
+        const { client } = fakeServer({ 'a.txt': 'server a' });
+        await assert.rejects(
+            new WorkspaceState(tmpDir, scope).initialize(client),
+            (err: any) => err.name === 'TfvcError' && err.message.includes(dir)
+        );
+        assert.strictEqual(fs.readFileSync(path.join(dir, 'inside.txt'), 'utf8'), 'keep me');
+        assert.ok(!fs.existsSync(statePath('baseline.json')));
+    });
+
+    it('first sync fails loud when a symlink sits where a file belongs and touches nothing', async t => {
+        const target = writeLocal('target.txt', 'keep me', false);
+        const link = path.join(tmpDir, 'a.txt');
+        try {
+            fs.symlinkSync(target, link);
+        } catch {
+            t.skip('symlinks are not available on this system');
+            return;
+        }
+        const { client } = fakeServer({ 'a.txt': 'server a' });
+        await assert.rejects(
+            new WorkspaceState(tmpDir, scope).initialize(client),
+            (err: any) => err.name === 'TfvcError' && err.message.includes(link)
+        );
+        assert.ok(fs.lstatSync(link).isSymbolicLink());
+        assert.strictEqual(fs.readFileSync(target, 'utf8'), 'keep me');
+    });
+
+    it('a retry after an interrupted first sync succeeds', async () => {
+        const files = { 'a.txt': 'server a', 'b.txt': 'server b', 'c.txt': 'server c' };
+        await assert.rejects(new WorkspaceState(tmpDir, scope).initialize(fakeServer(files, 'b.txt').client), /network down/);
+        const a = path.join(tmpDir, 'a.txt');
+        assert.ok(isReadOnly(a), 'the interrupted run left a read-only file behind');
+        assert.ok(!fs.existsSync(statePath('baseline.json')));
+
+        // A fresh state, as after a restart of the editor.
+        const state = new WorkspaceState(tmpDir, scope);
+        const result = await state.initialize(fakeServer(files).client);
+        assert.deepStrictEqual(result.keptLocalFiles, []);
+        for (const [name, content] of Object.entries(files)) {
+            assert.strictEqual(fs.readFileSync(path.join(tmpDir, name), 'utf8'), content);
+        }
+        assert.strictEqual(new WorkspaceState(tmpDir, scope).getBaselineItem(a)?.version, 1);
+        assert.deepStrictEqual(await state.getPendingChanges(), []);
+    });
+
+    it('a retry after an interrupted first sync can start while pending state exists', async () => {
+        // markAdd creates the state directory without a baseline.
+        const added = writeLocal('new.txt', 'new file', false);
+        new WorkspaceState(tmpDir, scope).markAdd([added]);
+        assert.ok(new WorkspaceState(tmpDir, scope).isInitialized);
+        const { client } = fakeServer({ 'a.txt': 'server a' });
+        await new WorkspaceState(tmpDir, scope).initialize(client);
+        assert.strictEqual(fs.readFileSync(path.join(tmpDir, 'a.txt'), 'utf8'), 'server a');
+    });
+
+    it('first sync refuses to run on a workspace that is already set up and changes nothing', async () => {
+        const first = fakeServer({ 'a.txt': 'server a', 'b.txt': 'server b' });
+        const state = new WorkspaceState(tmpDir, scope);
+        await state.initialize(first.client);
+        const a = path.join(tmpDir, 'a.txt');
+        const b = path.join(tmpDir, 'b.txt');
+        state.markCheckout([a]);
+        fs.chmodSync(a, 0o644);
+        fs.writeFileSync(a, 'edited');
+        fs.rmSync(b, { force: true });
+        state.markDelete([b]);
+        state.markAdd([writeLocal('new.txt', 'new file', false)]);
+        const baselineBefore = fs.readFileSync(statePath('baseline.json'), 'utf8');
+        const pendingBefore = fs.readFileSync(statePath('pending.json'), 'utf8');
+
+        const second = fakeServer({ 'a.txt': 'server a', 'b.txt': 'server b' });
+        await assert.rejects(
+            new WorkspaceState(tmpDir, scope).initialize(second.client),
+            (err: any) => err.name === 'TfvcError' && /already set up/.test(err.message) && /Get Latest/.test(err.message)
+        );
+        assert.strictEqual(second.calls.listItems, 0, 'no request before the guard');
+        assert.strictEqual(fs.readFileSync(a, 'utf8'), 'edited');
+        assert.ok(!fs.existsSync(b));
+        assert.strictEqual(fs.readFileSync(statePath('baseline.json'), 'utf8'), baselineBefore);
+        assert.strictEqual(fs.readFileSync(statePath('pending.json'), 'utf8'), pendingBefore);
+    });
+
+    it('first sync for another scope is not blocked by an existing baseline', async () => {
+        await new WorkspaceState(tmpDir, scope).initialize(fakeServer({ 'a.txt': 'server a' }).client);
+        const other = new WorkspaceState(tmpDir, '$/Other');
+        await other.initialize({
+            listItems: async () => [{ path: '$/Other/x.txt', version: 3, isFolder: false, url: '' }],
+            downloadItemBuffer: async () => Buffer.from('other x'),
+        } as any);
+        assert.strictEqual(fs.readFileSync(path.join(tmpDir, 'x.txt'), 'utf8'), 'other x');
+        assert.strictEqual(other.getBaselineItem(path.join(tmpDir, 'x.txt'))?.version, 3);
+    });
+
+    // ── Undo over read-only and writable files ────────────────────────
+
+    /** Fake server that answers per version: `versions[name][version]`; no version means the latest. */
+    function versionedServer(versions: Record<string, Record<number, string>>) {
+        const latest = (name: string) => Math.max(...Object.keys(versions[name]).map(Number));
+        return {
+            listItems: async () => Object.keys(versions).map(name => ({ path: `${scope}/${name}`, version: 1, isFolder: false, url: '' })),
+            downloadItemBuffer: async (serverPath: string, version?: number) => {
+                const name = serverPath.slice(scope.length + 1);
+                return Buffer.from(versions[name][version ?? latest(name)]);
+            },
+        } as any;
+    }
+
+    async function undoFixture(names: string[], log?: (m: string) => void) {
+        const versions: Record<string, Record<number, string>> = {};
+        for (const n of names) { versions[n] = { 1: `${n} v1` }; }
+        const client = versionedServer(versions);
+        const state = new WorkspaceState(tmpDir, scope, log);
+        await state.initialize(client);
+        return { state, client, versions, file: (n: string) => path.join(tmpDir, n) };
+    }
+
+    it('undo restores a changed file that is read-only again', async () => {
+        const { state, client, file } = await undoFixture(['a.txt']);
+        const a = file('a.txt');
+        state.markCheckout([a]);
+        // An editor that replaces the file and keeps its read-only mode.
+        fs.chmodSync(a, 0o644);
+        fs.writeFileSync(a, 'edited');
+        fs.chmodSync(a, 0o444);
+
+        await state.undoChanges(client, [a]);
+
+        assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a.txt v1');
+        assert.ok(isReadOnly(a));
+        assert.deepStrictEqual(await state.getPendingChanges(), []);
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(statePath('pending.json'), 'utf8')).checkouts, []);
+    });
+
+    it('undo of several files restores all of them when one in the middle is read-only', async () => {
+        const { state, client, file } = await undoFixture(['a.txt', 'b.txt', 'c.txt']);
+        const [a, b, c] = ['a.txt', 'b.txt', 'c.txt'].map(file);
+        for (const p of [a, b, c]) {
+            fs.chmodSync(p, 0o644);
+            fs.writeFileSync(p, 'edited');
+        }
+        fs.chmodSync(b, 0o444);
+        // Edits within the same millisecond as the baseline hide behind the mtime
+        // fast path of getPendingChanges. Move the times apart so the check is stable.
+        const later = new Date(Date.now() + 10_000);
+        for (const p of [a, b, c]) { fs.utimesSync(p, later, later); }
+        assert.strictEqual((await state.getPendingChanges()).length, 3);
+
+        await state.undoChanges(client, [a, b, c]);
+
+        for (const [n, p] of [['a.txt', a], ['b.txt', b], ['c.txt', c]]) {
+            assert.strictEqual(fs.readFileSync(p, 'utf8'), `${n} v1`);
+            assert.ok(isReadOnly(p));
+        }
+        assert.deepStrictEqual(await new WorkspaceState(tmpDir, scope).getPendingChanges(), []);
+    });
+
+    it('undo of a pending delete restores the baseline version, not the latest, and logs no error', async () => {
+        const logs: string[] = [];
+        const { state, client, versions, file } = await undoFixture(['a.txt'], m => logs.push(m));
+        const a = file('a.txt');
+        fs.chmodSync(a, 0o644);
+        fs.unlinkSync(a);
+        state.markDelete([a]);
+        versions['a.txt'][2] = 'a.txt v2 (newer on the server)';
+
+        await state.undoChanges(client, [a]);
+
+        assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a.txt v1');
+        assert.ok(isReadOnly(a));
+        assert.deepStrictEqual(logs, []);
+        assert.deepStrictEqual(JSON.parse(fs.readFileSync(statePath('pending.json'), 'utf8')).deletes, []);
+        assert.strictEqual(state.getBaselineItem(a)?.version, 1);
+        assert.deepStrictEqual(await state.getPendingChanges(), []);
+    });
+
+    it('undo of a pending delete without a baseline entry still restores the latest version', async () => {
+        const { state, client, versions, file } = await undoFixture(['a.txt']);
+        const a = file('a.txt');
+        fs.chmodSync(a, 0o644);
+        fs.unlinkSync(a);
+        state.markDelete([a]);
+        // Drop the baseline entry, as if it had been lost.
+        const baseline = JSON.parse(fs.readFileSync(statePath('baseline.json'), 'utf8'));
+        baseline.items = [];
+        fs.writeFileSync(statePath('baseline.json'), JSON.stringify(baseline));
+        versions['a.txt'][2] = 'a.txt v2';
+
+        const logs: string[] = [];
+        await new WorkspaceState(tmpDir, scope, m => logs.push(m)).undoChanges(client, [a]);
+
+        assert.strictEqual(fs.readFileSync(a, 'utf8'), 'a.txt v2');
+        assert.ok(isReadOnly(a));
+        assert.deepStrictEqual(logs, []);
+    });
+
+    it('undo gives a writable file back its mode when the replacement cannot be installed', async t => {
+        const { state, client, file } = await undoFixture(['a.txt']);
+        const a = file('a.txt');
+        fs.chmodSync(a, 0o644);
+        fs.writeFileSync(a, 'edited');
+        t.mock.method(require('node:fs'), 'renameSync', () => { throw new Error('replacement failed'); });
+
+        await assert.rejects(state.undoChanges(client, [a]), /replacement failed/);
+
+        assert.strictEqual(fs.readFileSync(a, 'utf8'), 'edited');
+        assert.ok(!isReadOnly(a), 'the writable file stays writable');
+    });
+
 });

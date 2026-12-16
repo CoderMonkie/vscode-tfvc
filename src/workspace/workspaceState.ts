@@ -16,8 +16,9 @@ import {
     PendingState,
     PendingChange,
     SyncResult,
+    InitializeResult,
 } from './types';
-import { computeFileHash } from './hashing';
+import { computeFileHash, md5Base64 } from './hashing';
 import { serverToLocal, localToServer, pathKey, samePath } from './pathMapping';
 import { AdoRestClient } from '../ado/restClient';
 import { TfvcItemFull } from '../ado/types';
@@ -29,6 +30,13 @@ type LogFn = (message: string) => void;
 const STATE_DIR = '.vscode-tfvc';
 const BASELINE_FILE = 'baseline.json';
 const PENDING_FILE = 'pending.json';
+
+/**
+ * Baseline mtime of a local file that was kept on first sync. No real file
+ * time is near it, so the fast path in getPendingChanges never skips the file
+ * and compares its hash with the server hash instead.
+ */
+const KEPT_FILE_MTIME = Number.MIN_SAFE_INTEGER;
 
 export class WorkspaceState {
     private baseline: BaselineState;
@@ -96,16 +104,32 @@ export class WorkspaceState {
     /**
      * Initialize workspace: fetch server file list and download all files.
      * Creates .vscode-tfvc/ and baseline.json.
+     *
+     * Local files that already exist are not overwritten blindly:
+     *  - same bytes as the server: kept, made read-only
+     *  - different bytes, read-only: replaced (an earlier sync or `tf get` left it)
+     *  - different bytes, writable: kept as it is, and recorded so that it shows
+     *    up as a pending edit. The returned list names these files.
+     *  - not a regular file: fails, nothing is touched
+     * A workspace that already has a baseline for this scope and root is not
+     * set up again: use syncBaseline (Get Latest) instead.
      */
     async initialize(
         restClient: AdoRestClient,
         onProgress?: (message: string) => void
-    ): Promise<void> {
+    ): Promise<InitializeResult> {
+        if (this.hasSavedBaseline()) {
+            throw new TfvcError(
+                `This workspace is already set up for ${this.scope}. Use Get Latest to update it.`
+            );
+        }
+
         onProgress?.('Fetching file list from server...');
         const items = await restClient.listItems(this.scope);
 
         const fileItems = items.filter(i => !i.isFolder);
         const newBaseline: BaselineItem[] = [];
+        const keptLocalFiles: string[] = [];
 
         for (let i = 0; i < fileItems.length; i++) {
             const item = fileItems[i];
@@ -118,20 +142,18 @@ export class WorkspaceState {
 
             // Download file content
             const content = await restClient.downloadItemBuffer(item.path);
-            fs.writeFileSync(localPath, content);
 
-            // Make read-only (TFVC convention)
-            fs.chmodSync(localPath, 0o444);
-
-            const hash = await computeFileHash(localPath);
-            const stat = fs.statSync(localPath);
+            const kept = await this.placeFirstSyncFile(localPath, content);
+            if (kept) { keptLocalFiles.push(localPath); }
 
             newBaseline.push({
                 serverPath: item.path,
                 localPath,
                 version: item.version,
-                hash,
-                mtime: stat.mtimeMs,
+                // The hash is always the server hash, so a kept file that differs
+                // from it is detected as an edit.
+                hash: md5Base64(content),
+                mtime: kept ? KEPT_FILE_MTIME : fs.statSync(localPath).mtimeMs,
                 isFolder: false,
             });
         }
@@ -153,6 +175,50 @@ export class WorkspaceState {
 
         this.saveBaseline();
         this.savePending();
+        return { keptLocalFiles };
+    }
+
+    /**
+     * Put the server content at `localPath` during first sync, following the
+     * rules in `initialize`. Returns true when a different, writable local file
+     * was kept.
+     */
+    private async placeFirstSyncFile(localPath: string, content: Buffer): Promise<boolean> {
+        const existing = fs.lstatSync(localPath, { throwIfNoEntry: false });
+        if (!existing) {
+            fs.writeFileSync(localPath, content, { flag: 'wx' });
+            fs.chmodSync(localPath, 0o444); // TFVC convention: read-only
+            return false;
+        }
+        if (!existing.isFile()) {
+            throw new TfvcError(
+                `Cannot set up the workspace: ${localPath} exists and is not a regular file. ` +
+                `Move or remove it, then run Initialize Workspace again.`
+            );
+        }
+        if (fs.readFileSync(localPath).equals(content)) {
+            fs.chmodSync(localPath, 0o444);
+            return false;
+        }
+        if ((existing.mode & 0o200) === 0) {
+            await this.replaceFile(localPath, content);
+            return false;
+        }
+        return true;
+    }
+
+    /** Whether baseline.json holds a baseline for this scope and root. */
+    private hasSavedBaseline(): boolean {
+        const baselinePath = path.join(this.stateDir, BASELINE_FILE);
+        if (!fs.existsSync(baselinePath)) { return false; }
+        try {
+            const saved: BaselineState = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
+            return samePath(saved.scope, this.scope) && samePath(path.resolve(saved.root), path.resolve(this.root));
+        } catch (err) {
+            // An unreadable baseline is not a set-up workspace; setting up again repairs it.
+            this.log(`Failed to read baseline: ${err}`);
+            return false;
+        }
     }
 
     /**
@@ -266,35 +332,14 @@ export class WorkspaceState {
             fs.mkdirSync(path.dirname(localPath), { recursive: true });
             const content = await restClient.downloadItemBuffer(item.path);
             if (existing && fs.existsSync(localPath)) {
-                // Stage beside the target: a failed write or rename must leave the
-                // original read-only file intact, including its permissions.
-                const staging = fs.mkdtempSync(path.join(path.dirname(localPath), '.tfvc-')); // 同卷替换暂存目录
-                const replacement = path.join(staging, 'content'); // 已下载的只读新版本
-                try {
-                    fs.writeFileSync(replacement, content, { flag: 'wx' });
-                    fs.chmodSync(replacement, 0o444);
-                    if (!fs.lstatSync(localPath).isFile() || await computeFileHash(localPath) !== existing.hash ||
-                        this.pending.checkouts.some(c => samePath(c, localPath)) ||
-                        this.pending.adds.some(a => samePath(a, localPath)) ||
-                        this.pending.deletes.some(d => samePath(d, item.path))) {
-                        results.push({ path: localPath, action: 'conflict' });
-                        continue;
-                    }
-                    // Windows refuses to replace a file that has the read-only attribute.
-                    // Make the target writable first; a failed rename leaves it read-only.
-                    fs.chmodSync(localPath, 0o644);
-                    try {
-                        fs.renameSync(replacement, localPath);
-                    } catch (err) {
-                        fs.chmodSync(localPath, 0o444);
-                        throw err;
-                    }
-                } finally {
-                    try {
-                        fs.rmSync(staging, { recursive: true, force: true });
-                    } catch (err) {
-                        try { this.log(`Could not clean up staging directory ${staging}: ${err}`); } catch { /* cleanup must not mask the sync result */ }
-                    }
+                const replaced = await this.replaceFile(localPath, content, async () =>
+                    fs.lstatSync(localPath).isFile() && await computeFileHash(localPath) === existing.hash &&
+                    !this.pending.checkouts.some(c => samePath(c, localPath)) &&
+                    !this.pending.adds.some(a => samePath(a, localPath)) &&
+                    !this.pending.deletes.some(d => samePath(d, item.path)));
+                if (!replaced) {
+                    results.push({ path: localPath, action: 'conflict' });
+                    continue;
                 }
             } else {
                 fs.writeFileSync(localPath, content, { flag: 'wx' });
@@ -381,6 +426,55 @@ export class WorkspaceState {
 
         this.saveBaseline();
         return results;
+    }
+
+    /**
+     * Replace `target` with `content` as a read-only file, safely.
+     *
+     * The content is staged beside the target and renamed into place, so a
+     * failed write or rename leaves the original file intact, including its
+     * permissions. The target may be missing, read-only or writable.
+     * `canReplace` runs after staging, right before the rename; when it
+     * returns false nothing is replaced and this returns false.
+     */
+    private async replaceFile(
+        target: string,
+        content: Buffer,
+        canReplace?: () => Promise<boolean>
+    ): Promise<boolean> {
+        const staging = fs.mkdtempSync(path.join(path.dirname(target), '.tfvc-')); // same volume as the target
+        const replacement = path.join(staging, 'content');
+        try {
+            fs.writeFileSync(replacement, content, { flag: 'wx' });
+            fs.chmodSync(replacement, 0o444);
+            if (canReplace && !(await canReplace())) {
+                return false;
+            }
+            const original = fs.lstatSync(target, { throwIfNoEntry: false });
+            if (!original || original.isSymbolicLink()) {
+                // Nothing to protect: a missing target, or a link that the rename replaces itself.
+                fs.renameSync(replacement, target);
+            } else {
+                // Windows refuses to replace a file that has the read-only attribute.
+                // Make the target writable first; a failed rename gives it its
+                // original mode back.
+                const originalMode = original.mode & 0o777;
+                fs.chmodSync(target, originalMode | 0o200);
+                try {
+                    fs.renameSync(replacement, target);
+                } catch (err) {
+                    fs.chmodSync(target, originalMode);
+                    throw err;
+                }
+            }
+            return true;
+        } finally {
+            try {
+                fs.rmSync(staging, { recursive: true, force: true });
+            } catch (err) {
+                try { this.log(`Could not clean up staging directory ${staging}: ${err}`); } catch { /* cleanup must not mask the sync result */ }
+            }
+        }
     }
 
     /**
@@ -602,7 +696,9 @@ export class WorkspaceState {
             catch { return ''; }
         }).filter(Boolean));
 
-        // Undo edits/checkouts: re-download server version
+        // Undo edits/checkouts: re-download the baseline version. This also
+        // restores a pending delete that has a baseline entry.
+        const restored = new Set<string>();
         for (const item of this.baseline.items) {
             if (!pathSet.has(pathKey(item.localPath))) { continue; }
 
@@ -611,8 +707,10 @@ export class WorkspaceState {
             // along with the file and then asked to undo). Recreate it before
             // writing.
             fs.mkdirSync(path.dirname(item.localPath), { recursive: true });
-            fs.writeFileSync(item.localPath, content);
-            fs.chmodSync(item.localPath, 0o444);
+            // The local content is discarded whatever it is, also in a file that
+            // was changed and is read-only again.
+            await this.replaceFile(item.localPath, content);
+            restored.add(pathKey(item.serverPath));
 
             // Update baseline hash/mtime
             item.hash = await computeFileHash(item.localPath);
@@ -622,15 +720,17 @@ export class WorkspaceState {
         // Undo adds: just remove from pending (don't delete local file)
         this.pending.adds = this.pending.adds.filter(p => !pathSet.has(pathKey(p)));
 
-        // Undo deletes: re-download and add back to baseline
-        const deletesToUndo = this.pending.deletes.filter(sp => serverPathSet.has(pathKey(sp)));
+        // Undo deletes without a baseline entry: download the latest version.
+        // A delete with a baseline entry was restored above at its baseline
+        // version; the latest version must not replace it.
+        const deletesToUndo = this.pending.deletes
+            .filter(sp => serverPathSet.has(pathKey(sp)) && !restored.has(pathKey(sp)));
         for (const serverPath of deletesToUndo) {
             const localPath = serverToLocal(serverPath, this.scope, this.root);
             try {
                 const content = await restClient.downloadItemBuffer(serverPath);
                 fs.mkdirSync(path.dirname(localPath), { recursive: true });
-                fs.writeFileSync(localPath, content);
-                fs.chmodSync(localPath, 0o444);
+                await this.replaceFile(localPath, content);
             } catch (err) {
                 this.log(`Failed to restore ${serverPath}: ${err}`);
             }
