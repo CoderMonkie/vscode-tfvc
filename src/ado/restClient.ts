@@ -178,7 +178,7 @@ export class AdoRestClient {
 
     private async getBuffer(url: string): Promise<Buffer> {
         const res = await this.requestBuffer(url, 'GET', { Accept: 'application/octet-stream' });
-        if (res.status !== 200) {
+        if (res.status < 200 || res.status >= 300) {
             throw classifyHttpError(res.status, res.body.toString('utf8'), 'ADO download error');
         }
         return res.body;

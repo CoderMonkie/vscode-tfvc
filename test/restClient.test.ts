@@ -101,6 +101,8 @@ describe('TFVC versioned downloads', () => {
         const client = new AdoRestClient(httpClient, '', 'pat', 'TestProject', baseUrl, '', '4.1');
         responder = () => ({ body: 'bytes' });
         await client.downloadItemBuffer('$/TestProject/file', 9);
+        responder = () => ({ status: 206, body: 'partial bytes' });
+        assert.strictEqual((await client.downloadItemBuffer('$/TestProject/file', 9)).toString(), 'partial bytes');
         assert.strictEqual(captured[0].query.get('versionDescriptor.versionType'), 'changeset');
         assert.strictEqual(captured[0].query.get('versionDescriptor.version'), '9');
         responder = () => ({ status: 302, body: 'sign in' });
