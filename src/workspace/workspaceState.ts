@@ -67,9 +67,21 @@ export class WorkspaceState {
         try {
             const baselinePath = path.join(this.stateDir, BASELINE_FILE);
             if (fs.existsSync(baselinePath)) {
-                this.baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8'));
+                const baseline = JSON.parse(fs.readFileSync(baselinePath, 'utf8')) as BaselineState;
+                if (path.resolve(baseline.root) !== path.resolve(this.root)) {
+                    throw new TfvcError('The saved baseline does not match the configured workspace root. Use the original root or a fresh workspace.');
+                }
+                if (samePath(baseline.scope, this.scope)) {
+                    if (!baseline.items.every(item => path.resolve(item.localPath) === path.resolve(serverToLocal(item.serverPath, this.scope, this.root)))) {
+                        throw new TfvcError('The saved baseline does not match the configured root/scope. Use the original mapping or a fresh workspace.');
+                    }
+                    this.baseline = baseline;
+                }
             }
         } catch (err) {
+            if (err instanceof TfvcError && /does not match the configured (workspace root|root\/scope)/.test(err.message)) {
+                throw err;
+            }
             this.log(`Failed to load baseline: ${err}`);
         }
 

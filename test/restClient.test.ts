@@ -93,6 +93,18 @@ describe('AdoRestClient constructor (I20)', () => {
         // trust the constructor-level change and let the fetch tests above
         // cover the downstream behaviour.
     });
+
+    it('supports a mapped subfolder and rejects scopes outside the team project', () => {
+        const client = new AdoRestClient(httpClient, '', 'pat', 'TestProject', baseUrl, '', '4.1', '$/TestProject/Dev/中文');
+        assert.strictEqual(client.scope, '$/TestProject/Dev/中文');
+        for (const invalidScope of ['$/OtherProject/Dev', '/', '$/TestProject/../Other', '$/TestProject//Docs']) {
+            assert.throws(
+                () => new AdoRestClient(httpClient, '', 'pat', 'TestProject', baseUrl, '', '4.1', invalidScope),
+                /tfvc\.scope/,
+            );
+        }
+        assert.strictEqual(new AdoRestClient(httpClient, '', 'pat', 'TestProject/Dev', baseUrl).scope, '$/TestProject/Dev');
+    });
 });
 
 describe('AdoRestClient api-version override (v0.3.5)', () => {
