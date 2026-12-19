@@ -248,7 +248,7 @@ export class AdoRestClient {
         if (res.status === 404) { return undefined; }
         if (res.status !== 200) { throw classifyHttpError(res.status, res.body, 'ADO item lookup error'); }
         const item = JSON.parse(res.body) as TfvcItemFull;
-        if (typeof item?.path !== 'string' || item.path.toLowerCase() !== tfvcPath.toLowerCase() ||
+        if (typeof item?.path !== 'string' || item.path.toLowerCase() !== tfvcPath.toLowerCase() || item.isFolder === true ||
             !Number.isSafeInteger(item.version) || item.version <= 0) {
             throw new TfvcError(`Unexpected metadata for ${tfvcPath}; refusing to write.`);
         }

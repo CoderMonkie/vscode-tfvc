@@ -47,7 +47,8 @@ export class WorkspaceState {
     constructor(
         private readonly root: string,
         private readonly scope: string,
-        logger?: LogFn
+        logger?: LogFn,
+        private readonly lstat: typeof fs.lstatSync = fs.lstatSync
     ) {
         this.stateDir = path.join(root, STATE_DIR);
         this.log = logger || console.error;
@@ -428,7 +429,13 @@ export class WorkspaceState {
             return true;
         }
 
-        const stat = fs.lstatSync(localPath, { throwIfNoEntry: false });
+        let stat: fs.Stats | undefined;
+        try {
+            stat = this.lstat(localPath, { throwIfNoEntry: false });
+        } catch (err) {
+            this.log(`Could not inspect ${localPath} during sync: ${err}`);
+            return true;
+        }
         if (!stat) { return false; }
         if (!baseline || !stat.isFile()) { return true; }
         try {

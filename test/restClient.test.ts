@@ -163,9 +163,12 @@ describe('AdoRestClient.getLatestItem', () => {
         await assert.rejects(() => client.getLatestItem('$/TestProject/missing.txt'), /503/);
     });
 
-    it('rejects mismatched or invalid metadata', async () => {
-        responder = () => ({ body: JSON.stringify({ path: '$/TestProject/other.txt', version: 4, isFolder: false, url: '' }) });
+    it('rejects mismatched, invalid or folder metadata', async () => {
         const client = new AdoRestClient(httpClient, '', 'pat', 'TestProject', baseUrl, '');
+        responder = () => ({ body: JSON.stringify({ path: '$/TestProject/other.txt', version: 4, isFolder: false, url: '' }) });
+        await assert.rejects(() => client.getLatestItem('$/TestProject/file.txt'), /Unexpected metadata/);
+
+        responder = () => ({ body: JSON.stringify({ path: '$/TestProject/file.txt', version: 4, isFolder: true, url: '' }) });
         await assert.rejects(() => client.getLatestItem('$/TestProject/file.txt'), /Unexpected metadata/);
     });
 });
