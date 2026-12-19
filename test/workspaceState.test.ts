@@ -822,6 +822,48 @@ describe('WorkspaceState', () => {
         assert.strictEqual(other.getBaselineItem(path.join(tmpDir, 'x.txt'))?.version, 3);
     });
 
+    it('does not delete a baseline file when it is omitted from a listing but still exists on the server', async () => {
+        const { state, client } = await readOnlyFixture();
+        const localPath = path.join(tmpDir, 'tracked.txt');
+        const mock = {
+            ...client,
+            listItems: async () => [],
+            getLatestItem: async () => ({ path: `${scope}/tracked.txt`, version: 1, isFolder: false, url: '' }),
+        };
+
+        assert.deepStrictEqual(await state.syncBaseline(mock as any, [localPath]), [{ path: localPath, action: 'conflict' }]);
+        assert.strictEqual(fs.readFileSync(localPath, 'utf8'), 'version 1');
+        assert.strictEqual(state.getBaselineItem(localPath)?.version, 1);
+    });
+
+    it('removes a baseline file only after the server confirms it is deleted', async () => {
+        const { state, client } = await readOnlyFixture();
+        const localPath = path.join(tmpDir, 'tracked.txt');
+        const mock = { ...client, listItems: async () => [], getLatestItem: async () => undefined };
+
+        assert.deepStrictEqual(await state.syncBaseline(mock as any, [localPath]), [{ path: localPath, action: 'deleting' }]);
+        assert.ok(!fs.existsSync(localPath));
+        assert.strictEqual(state.getBaselineItem(localPath), undefined);
+    });
+
+    it('keeps local edits made while confirming a server-side deletion', async () => {
+        const { state, client } = await readOnlyFixture();
+        const localPath = path.join(tmpDir, 'tracked.txt');
+        const mock = {
+            ...client,
+            listItems: async () => [],
+            getLatestItem: async () => {
+                fs.chmodSync(localPath, 0o644);
+                fs.writeFileSync(localPath, 'edited during lookup');
+                return undefined;
+            },
+        };
+
+        assert.deepStrictEqual(await state.syncBaseline(mock as any, [localPath]), [{ path: localPath, action: 'conflict' }]);
+        assert.strictEqual(fs.readFileSync(localPath, 'utf8'), 'edited during lookup');
+        assert.strictEqual(state.getBaselineItem(localPath)?.version, 1);
+    });
+
     // ── Undo over read-only and writable files ────────────────────────
 
     /** Fake server that answers per version: `versions[name][version]`; no version means the latest. */
