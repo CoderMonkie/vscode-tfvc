@@ -112,7 +112,7 @@ export class AdoRestClient {
         this.project = project;
         const projectScope = `$/${project}`;
         const scope = (scopeOverride.trim() || projectScope).replace(/\/$/, '');
-        if ((scopeOverride.trim() && /[\\/]/.test(project)) ||
+        if (/[\\/]/.test(project) ||
             !(scope.toLowerCase() === projectScope.toLowerCase() || scope.toLowerCase().startsWith(projectScope.toLowerCase() + '/')) ||
             scope.slice(2).split('/').some(part => !part || part === '.' || part === '..' || part.includes('\\'))) {
             throw new TfvcError('tfvc.scope must be a TFVC path inside the team project named in tfvc.adoProject.');

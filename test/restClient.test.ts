@@ -103,7 +103,11 @@ describe('AdoRestClient constructor (I20)', () => {
                 /tfvc\.scope/,
             );
         }
-        assert.strictEqual(new AdoRestClient(httpClient, '', 'pat', 'TestProject/Dev', baseUrl).scope, '$/TestProject/Dev');
+        assert.throws(
+            () => new AdoRestClient(httpClient, '', 'pat', 'TestProject/Dev', baseUrl),
+            /tfvc\.scope/,
+            'adoProject must be the team project name; use tfvc.scope for a subfolder',
+        );
     });
 });
 
