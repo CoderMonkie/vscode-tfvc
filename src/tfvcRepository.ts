@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { installWorkspaceFile, WorkspaceState } from './workspace/workspaceState';
 import { PendingChange, CheckinResult, SyncResult, HistoryEntry, ChangeType, InitializeResult } from './workspace/types';
-import { assertWorkspacePath, localToServer, serverToLocal, pathKey, samePath } from './workspace/pathMapping';
+import { localToServer, serverToLocal, pathKey, samePath } from './workspace/pathMapping';
 import { AdoRestClient } from './ado/restClient';
 import { TfvcSoapClient, TfvcUploadClient, PendChangeRequest } from '@qodevai/tfs-soap/tfvc';
 import { TfvcError } from '@qodevai/tfs-soap/core';
