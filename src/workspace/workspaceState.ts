@@ -18,7 +18,7 @@ import {
     SyncResult,
     InitializeResult,
 } from './types';
-import { computeFileHash, md5Base64 } from './hashing';
+import { computeFileHash } from './hashing';
 import { serverToLocal, localToServer, pathKey, samePath } from './pathMapping';
 import { AdoRestClient } from '../ado/restClient';
 import { TfvcItemFull } from '../ado/types';

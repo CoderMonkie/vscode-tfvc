@@ -5,7 +5,7 @@ import { PendingChange, CheckinResult, SyncResult, HistoryEntry, ChangeType, Ini
 import { assertWorkspacePath, localToServer, serverToLocal, pathKey, samePath } from './workspace/pathMapping';
 import { AdoRestClient } from './ado/restClient';
 import { TfvcSoapClient, TfvcUploadClient, PendChangeRequest } from '@qodevai/tfs-soap/tfvc';
-import { TfvcError } from '@qodevai/tfs-soap/core';
+import { TfvcError, md5Base64 } from '@qodevai/tfs-soap/core';
 import { ServerWorkspace } from './workspace/serverWorkspace';
 import { encodeFileContent, detectContentEncoding } from './ado/encoding';
 import { ShelvesetInfo, TfvcChangePayload } from './ado/types';

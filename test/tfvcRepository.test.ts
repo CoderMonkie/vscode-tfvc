@@ -8,7 +8,7 @@ import { PendingChange, BaselineItem, SyncResult } from '../src/workspace/types'
 import { WorkspaceState } from '../src/workspace/workspaceState';
 import { AdoRestClient } from '../src/ado/restClient';
 import { TfvcSoapClient, TfvcUploadClient, PendChangeRequest, WorkspaceInfo, ShelveFailure, UploadRequest, UploadResult } from '@qodevai/tfs-soap/tfvc';
-import { TfvcError } from '@qodevai/tfs-soap/core';
+import { TfvcError, md5Base64 } from '@qodevai/tfs-soap/core';
 import { ServerWorkspace } from '../src/workspace/serverWorkspace';
 import { ChangesetResponse, ChangesetInfo, ShelvesetInfo, ShelvesetChange, CreateChangesetRequest } from '../src/ado/types';
 
@@ -384,7 +384,7 @@ describe('TfvcRepository.checkin', () => {
 
         assert.strictEqual(f.state.updateBaselineAfterCheckinCalls.length, 1);
         assert.strictEqual(f.state.updateBaselineAfterCheckinCalls[0].version, 99);
-        assert.strictEqual(f.state.updateBaselineAfterCheckinCalls[0].uploadedHashes.get(local), require('../src/workspace/hashing').md5Base64(Buffer.from('edit-content')));
+        assert.strictEqual(f.state.updateBaselineAfterCheckinCalls[0].uploadedHashes.get(local), md5Base64(Buffer.from('edit-content')));
         assert.deepStrictEqual(f.state.clearPendingCalls, [[local]]);
     });
 
