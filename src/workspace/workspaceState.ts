@@ -37,6 +37,8 @@ const PENDING_FILE = 'pending.json';
  * and compares its hash with the server hash instead.
  */
 const KEPT_FILE_MTIME = Number.MIN_SAFE_INTEGER;
+// Sentinel used when a file may have changed during Check In; forces a hash check.
+const MTIME_REHASH_REQUIRED = -1;
 
 export class WorkspaceState {
     private baseline: BaselineState;
@@ -656,7 +658,7 @@ export class WorkspaceState {
                 const existing = this.baseline.items.find(i => samePath(i.serverPath, change.serverPath));
                 const hash = uploadedHashes.get(change.localPath);
                 if (!hash) { throw new TfvcError(`Missing uploaded hash for ${change.serverPath}`); }
-                let mtime = -1;
+                let mtime = MTIME_REHASH_REQUIRED;
                 const stat = fs.lstatSync(change.localPath, { throwIfNoEntry: false });
                 if (stat?.isFile() && md5Base64(fs.readFileSync(change.localPath)) === hash) {
                     fs.chmodSync(change.localPath, 0o444);

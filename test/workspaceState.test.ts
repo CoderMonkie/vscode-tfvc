@@ -683,6 +683,26 @@ describe('WorkspaceState', () => {
         assert.ok(!fs.readdirSync(tmpDir).some(n => n.startsWith('.tfvc-')), 'no staging directory left');
     });
 
+    it('rechecks the hash when a file changes while Check In is in flight', async () => {
+        const p = writeLocal('a.txt', 'server a', true);
+        const { client } = fakeServer({ 'a.txt': 'server a' });
+        const state = new WorkspaceState(tmpDir, scope);
+        await state.initialize(client);
+
+        fs.chmodSync(p, 0o644);
+        fs.writeFileSync(p, 'uploaded content');
+        const uploadedHash = md5base64('uploaded content');
+        fs.writeFileSync(p, 'later local edit');
+        await state.updateBaselineAfterCheckin([
+            { localPath: p, serverPath: `${scope}/a.txt`, changeType: 'edit' },
+        ], 2, new Map([[p, uploadedHash]]));
+
+        assert.strictEqual(state.getBaselineItem(p)?.mtime, -1);
+        assert.deepStrictEqual(await state.getPendingChanges(), [
+            { localPath: p, serverPath: `${scope}/a.txt`, changeType: 'edit' },
+        ]);
+    });
+
     it('first sync keeps a different writable file and reports it as a pending edit', async () => {
         const p = writeLocal('a.txt', 'my local work', false);
         writeLocal('b.txt', 'server b', true);
