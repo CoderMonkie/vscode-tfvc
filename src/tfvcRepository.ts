@@ -390,8 +390,13 @@ export class TfvcRepository {
                 } catch (err) {
                     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') { throw err; }
                 }
-                if (seen.has(key) || (item.kind === 'add' ? !!baseline || exists :
-                    !baseline || item.version === undefined || baseline.version !== item.version || !exists) ||
+                if (item.kind !== 'add' && item.version === undefined) {
+                    throw new TfvcError(`Unshelve stopped: ${item.serverPath} is missing its TFVC item version; no files applied.`);
+                }
+                if (item.kind !== 'add' && baseline && baseline.version !== item.version) {
+                    throw new TfvcError(`Unshelve stopped: ${item.serverPath} version ${item.version} does not match workspace baseline version ${baseline.version}; no files applied.`);
+                }
+                if (seen.has(key) || (item.kind === 'add' ? !!baseline || exists : !baseline || !exists) ||
                     this.state.hasLocalChange(item.localPath, item.serverPath)) {
                     throw new TfvcError(`Unshelve stopped: ${item.serverPath} conflicts with the local workspace. No files applied.`);
                 }

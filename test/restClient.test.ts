@@ -141,6 +141,20 @@ describe('AdoRestClient api-version override (v0.3.5)', () => {
     });
 });
 
+describe('AdoRestClient.downloadItemBuffer', () => {
+    it('rejects partial and redirected responses instead of applying incomplete content', async () => {
+        const client = new AdoRestClient(httpClient, '', 'pat', 'TestProject', baseUrl, '');
+        for (const status of [206, 302]) {
+            responder = () => ({ status, body: 'not a complete download' });
+            await assert.rejects(
+                () => client.downloadItemBuffer('$/TestProject/file.bin'),
+                (err: Error & { statusCode?: number }) =>
+                    err.statusCode === status && err.message.includes('complete TFVC download'),
+            );
+        }
+    });
+});
+
 describe('AdoRestClient.fetchItemContent', () => {
     it('omits version params when no version is provided (HEAD)', async () => {
         captured = [];

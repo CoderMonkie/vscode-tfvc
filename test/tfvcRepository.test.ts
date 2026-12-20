@@ -573,15 +573,31 @@ describe('TfvcRepository.unshelve', () => {
         assert.deepStrictEqual(f.state.markAddCalls, [[path.join(tmpRoot, 'new.ts')]]);
     });
 
-    it('preflights every change before downloading or applying when baseline conflicts', async () => {
+    it('reports a missing TFVC item version before downloading or applying', async () => {
         const tmpRoot = trackRoot(fs.mkdtempSync(path.join(os.tmpdir(), 'tfvc-repo-')));
         const localPath = path.join(tmpRoot, 'src', 'a.ts');
         fs.mkdirSync(path.dirname(localPath), { recursive: true });
         fs.writeFileSync(localPath, 'local');
         const f = makeRepo({ scope: '$/Proj', root: tmpRoot }, {
+            shelveChanges: [{ path: '$/Proj/src/a.ts', changeType: 'edit', downloadUrl: '' }],
+        }, tmpRoot);
+        await assert.rejects(() => f.repo.unshelve('s'), /missing its TFVC item version/);
+        assert.strictEqual(fs.readFileSync(localPath, 'utf8'), 'local');
+        assert.strictEqual(f.rest.fetchShelvedContentCalls.length, 0);
+    });
+
+    it('reports a TFVC item version mismatch before downloading or applying', async () => {
+        const tmpRoot = trackRoot(fs.mkdtempSync(path.join(os.tmpdir(), 'tfvc-repo-')));
+        const localPath = path.join(tmpRoot, 'src', 'a.ts');
+        fs.mkdirSync(path.dirname(localPath), { recursive: true });
+        fs.writeFileSync(localPath, 'local');
+        const baseline = new Map<string, BaselineItem>([['$/Proj/src/a.ts', {
+            serverPath: '$/Proj/src/a.ts', localPath, version: 1, hash: 'baseline-hash', mtime: 0, isFolder: false,
+        }]]);
+        const f = makeRepo({ scope: '$/Proj', root: tmpRoot, baseline }, {
             shelveChanges: [{ path: '$/Proj/src/a.ts', changeType: 'edit', downloadUrl: '', version: 2 }],
         }, tmpRoot);
-        await assert.rejects(() => f.repo.unshelve('s'), /conflicts with the local workspace/);
+        await assert.rejects(() => f.repo.unshelve('s'), /version 2 does not match workspace baseline version 1/);
         assert.strictEqual(fs.readFileSync(localPath, 'utf8'), 'local');
         assert.strictEqual(f.rest.fetchShelvedContentCalls.length, 0);
     });

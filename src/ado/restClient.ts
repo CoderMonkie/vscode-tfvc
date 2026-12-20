@@ -179,7 +179,12 @@ export class AdoRestClient {
     private async getBuffer(url: string): Promise<Buffer> {
         const res = await this.requestBuffer(url, 'GET', { Accept: 'application/octet-stream' });
         if (res.status !== 200) {
-            throw classifyHttpError(res.status, res.body.toString('utf8'), 'ADO download error');
+            // A download must be complete; do not apply partial (206) or redirected content.
+            throw classifyHttpError(
+                res.status,
+                res.body.toString('utf8'),
+                'Expected HTTP 200 for complete TFVC download (partial/redirect responses are not accepted)',
+            );
         }
         return res.body;
     }
