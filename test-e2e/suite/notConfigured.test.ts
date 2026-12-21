@@ -97,6 +97,8 @@ suite('Not-configured error surface', () => {
             assert.match(msg, /not configured/i, `${commandId}: expected "not configured" in: ${msg}`);
             assert.match(msg, /set pat/i, `${commandId}: expected "Set PAT" mention in: ${msg}`);
             assert.match(msg, /adoproject/i, `${commandId}: expected adoProject mention in: ${msg}`);
+            assert.match(msg, /tfvc: refresh/i, `${commandId}: expected Refresh guidance in: ${msg}`);
+            assert.match(msg, /fresh folder/i, `${commandId}: expected fresh-folder guidance in: ${msg}`);
         });
     }
 

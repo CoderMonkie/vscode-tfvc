@@ -102,12 +102,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
         disposeRepoScoped();
 
+        // Clear previous clients before constructing new ones so an invalid
+        // mapping cannot leave callers using connections from the old scope.
+        restClient = undefined;
+        soapClient = undefined;
+        reviewTree.setRestClient(undefined);
+        reviewContent.setRestClient(undefined);
+        reviewComments.setSoapClient(undefined);
+
         if (!pat || !project || (!org && !baseUrl)) {
-            restClient = undefined;
-            soapClient = undefined;
-            reviewTree.setRestClient(undefined);
-            reviewContent.setRestClient(undefined);
-            reviewComments.setSoapClient(undefined);
             return;
         }
 
@@ -179,7 +182,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     function notConfigured(): void {
         vscode.window.showErrorMessage(
             'TFVC: Not configured. Run "TFVC: Set PAT", set tfvc.adoProject and either tfvc.adoOrg (cloud) ' +
-            'or tfvc.adoBaseUrl (on-prem) in settings, then run "TFVC: Initialize Workspace".'
+            'or tfvc.adoBaseUrl (on-prem) in settings. Use "TFVC: Refresh" for existing workspaces; ' +
+            'run "TFVC: Initialize Workspace" only in a fresh folder.'
         );
     }
 
@@ -373,7 +377,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
     outputChannel.appendLine(`TFVC workspace root: ${root}`);
 
-    await initRestClient();
+    try {
+        await initRestClient();
+    } catch (err) {
+        // Keep configuration listeners registered so fixing the mapping does
+        // not require reloading the window.
+        const detail = err instanceof Error ? err.message : String(err);
+        logError(`Workspace unavailable: ${detail}`);
+        vscode.window.showErrorMessage(`TFVC: ${detail}`);
+        return;
+    }
 
     if (repo) {
         await repo.refresh();
